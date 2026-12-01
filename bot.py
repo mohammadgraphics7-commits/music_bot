@@ -3,7 +3,6 @@ import glob
 import time
 import re
 import threading
-import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
@@ -11,33 +10,21 @@ import yt_dlp
 import imageio_ffmpeg
 
 
-# ==================================================
-# Settings
-# ==================================================
+# =========================
+# CONFIG
+# =========================
 
 TOKEN = os.getenv("TOKEN")
 
 if not TOKEN:
-    raise RuntimeError("TOKEN environment variable is not set.")
+    raise RuntimeError("TOKEN environment variable is missing")
 
 API_URL = f"https://api.telegram.org/bot{TOKEN}"
 
 PORT = int(os.getenv("PORT", "10000"))
 RENDER_URL = os.getenv("RENDER_EXTERNAL_URL")
 
-
-# ==================================================
-# FFmpeg
-# ==================================================
-
 FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
-
-print("FFMPEG:", FFMPEG_PATH)
-
-
-# ==================================================
-# HTTP Client
-# ==================================================
 
 client = httpx.Client(
     timeout=httpx.Timeout(
@@ -45,357 +32,284 @@ client = httpx.Client(
         read=60,
         write=300,
         pool=300
-    ),
-    follow_redirects=True
+    )
 )
 
 
-# ==================================================
-# Telegram API
-# ==================================================
+# =========================
+# TELEGRAM API
+# =========================
 
-def telegram(method, data=None, files=None, timeout=None):
+def telegram(method, data=None):
+    try:
+        response = client.post(
+            f"{API_URL}/{method}",
+            data=data or {}
+        )
 
-    url = f"{API_URL}/{method}"
+        response.raise_for_status()
+        return response.json()
 
-    response = client.post(
-        url,
-        data=data,
-        files=files,
-        timeout=timeout
-    )
+    except Exception as error:
+        print("TELEGRAM ERROR:", repr(error))
+        return None
 
-    response.raise_for_status()
-
-    result = response.json()
-
-    if not result.get("ok"):
-        raise Exception(result)
-
-    return result
-
-
-# ==================================================
-# Send Message
-# ==================================================
 
 def send_message(chat_id, text):
-
-    return telegram(
+    result = telegram(
         "sendMessage",
-        data={
-            "chat_id": str(chat_id),
+        {
+            "chat_id": chat_id,
+            "text": text
+        }
+    )
+
+    if result and result.get("ok"):
+        return result["result"]["message_id"]
+
+    return None
+
+
+def edit_message(chat_id, message_id, text):
+    telegram(
+        "editMessageText",
+        {
+            "chat_id": chat_id,
+            "message_id": message_id,
             "text": text
         }
     )
 
 
-# ==================================================
-# Edit Message
-# ==================================================
+def delete_message(chat_id, message_id):
+    telegram(
+        "deleteMessage",
+        {
+            "chat_id": chat_id,
+            "message_id": message_id
+        }
+    )
 
-def edit_message(chat_id, message_id, text):
 
+def send_audio(chat_id, filepath, title=None, performer=None):
     try:
+        with open(filepath, "rb") as audio_file:
 
-        return telegram(
-            "editMessageText",
-            data={
-                "chat_id": str(chat_id),
-                "message_id": str(message_id),
-                "text": text
+            files = {
+                "audio": (
+                    os.path.basename(filepath),
+                    audio_file,
+                    "audio/mpeg"
+                )
             }
-        )
+
+            data = {
+                "chat_id": str(chat_id)
+            }
+
+            if title:
+                data["title"] = title[:64]
+
+            if performer:
+                data["performer"] = performer[:64]
+
+            response = client.post(
+                f"{API_URL}/sendAudio",
+                data=data,
+                files=files,
+                timeout=httpx.Timeout(
+                    connect=30,
+                    read=300,
+                    write=300,
+                    pool=300
+                )
+            )
+
+            response.raise_for_status()
+
+            result = response.json()
+
+            if not result.get("ok"):
+                print("SEND AUDIO ERROR:", result)
+
+            return result
 
     except Exception as error:
-
-        print(
-            "EDIT MESSAGE ERROR:",
-            repr(error)
-        )
-
+        print("SEND AUDIO ERROR:", repr(error))
         return None
 
 
-# ==================================================
-# Delete Message
-# ==================================================
-
-def delete_message(chat_id, message_id):
-
-    try:
-
-        telegram(
-            "deleteMessage",
-            data={
-                "chat_id": str(chat_id),
-                "message_id": str(message_id)
-            }
-        )
-
-    except Exception as error:
-
-        print(
-            "DELETE MESSAGE ERROR:",
-            repr(error)
-        )
-
-
-# ==================================================
-# Send Audio
-# ==================================================
-
-def send_audio(
-    chat_id,
-    file_path,
-    title,
-    performer
-):
-
-    with open(file_path, "rb") as audio:
-
-        files = {
-            "audio": (
-                os.path.basename(file_path),
-                audio,
-                "audio/mpeg"
-            )
-        }
-
-        data = {
-            "chat_id": str(chat_id),
-            "title": title[:64],
-            "performer": performer[:64],
-            "caption": "🎵 MP3 | 320kbps"
-        }
-
-        return telegram(
-            "sendAudio",
-            data=data,
-            files=files,
-            timeout=300
-        )
-
-
-# ==================================================
-# Download Progress
-# ==================================================
+# =========================
+# PROGRESS
+# =========================
 
 class DownloadProgress:
 
-    def __init__(
-        self,
-        chat_id,
-        status_message_id,
-        service_name
-    ):
-
+    def __init__(self, chat_id, message_id):
         self.chat_id = chat_id
-        self.status_message_id = status_message_id
-        self.service_name = service_name
+        self.message_id = message_id
 
-        self.last_percent = -1
         self.last_update = 0
-
+        self.last_percent = -1
 
     def hook(self, data):
 
-        try:
+        if data.get("status") != "downloading":
+            return
 
-            status = data.get("status")
+        now = time.time()
 
-            if status != "downloading":
-                return
+        downloaded = data.get("downloaded_bytes", 0)
+        total = data.get("total_bytes") or data.get("total_bytes_estimate")
 
-            total_bytes = (
-                data.get("total_bytes")
-                or data.get("total_bytes_estimate")
-            )
+        if total:
+            percent = int(downloaded * 100 / total)
+        else:
+            percent = 0
 
-            downloaded_bytes = (
-                data.get("downloaded_bytes", 0)
-            )
+        speed = data.get("speed")
 
-            if not total_bytes:
-                return
-
-            percent = int(
-                downloaded_bytes
-                * 100
-                / total_bytes
-            )
-
-            percent = max(
-                0,
-                min(100, percent)
-            )
-
-            now = time.time()
-
-            # جلوگیری از درخواست زیاد به Telegram
-            if (
-                percent == self.last_percent
-                or now - self.last_update < 5
-            ):
-                return
-
-            self.last_percent = percent
-            self.last_update = now
-
-            bar_length = 10
-
-            filled = int(
-                bar_length
-                * percent
-                / 100
-            )
-
-            bar = (
-                "█" * filled
-                + "░" * (bar_length - filled)
-            )
-
-            speed = data.get("speed")
-
-            if speed:
-
-                speed_mb = (
-                    speed / 1024 / 1024
-                )
-
-                speed_text = (
-                    f"\n⚡ سرعت: "
-                    f"{speed_mb:.2f} MB/s"
-                )
-
+        if speed:
+            if speed > 1024 * 1024:
+                speed_text = f"{speed / 1024 / 1024:.1f} MB/s"
             else:
+                speed_text = f"{speed / 1024:.0f} KB/s"
+        else:
+            speed_text = "نامشخص"
 
-                speed_text = ""
+        if (
+            now - self.last_update >= 5
+            or percent != self.last_percent
+        ):
+
+            self.last_update = now
+            self.last_percent = percent
+
+            bars = int(percent / 10)
+
+            progress_bar = "█" * bars + "░" * (10 - bars)
 
             text = (
-                f"{self.service_name}\n\n"
-                "⬇️ در حال دانلود...\n\n"
-                f"{bar} {percent}%"
-                f"{speed_text}"
+                f"🎵 در حال دانلود...\n\n"
+                f"[{progress_bar}] {percent}%\n"
+                f"سرعت: {speed_text}"
             )
 
-            edit_message(
-                self.chat_id,
-                self.status_message_id,
-                text
-            )
-
-        except Exception as error:
-
-            print(
-                "PROGRESS ERROR:",
-                repr(error)
-            )
+            try:
+                edit_message(
+                    self.chat_id,
+                    self.message_id,
+                    text
+                )
+            except Exception:
+                pass
 
 
-# ==================================================
-# Download Music
-# ==================================================
+# =========================
+# URL DETECTION
+# =========================
 
-def download_music(
-    url,
-    service,
-    progress_hook
-):
+def detect_service(url):
 
-    output_template = "music_%(id)s.%(ext)s"
+    url_lower = url.lower()
+
+    if (
+        "youtube.com" in url_lower
+        or "youtu.be" in url_lower
+        or "youtube-nocookie.com" in url_lower
+    ):
+        return "youtube"
+
+    if (
+        "soundcloud.com" in url_lower
+        or "on.soundcloud.com" in url_lower
+    ):
+        return "soundcloud"
+
+    if (
+        "spotify.com" in url_lower
+        or "open.spotify.com" in url_lower
+    ):
+        return "spotify"
+
+    if (
+        "radiojavan.com" in url_lower
+        or "play.radiojavan.com" in url_lower
+    ):
+        return "radiojavan"
+
+    return None
 
 
-    # ==================================================
-    # YouTube
-    # ==================================================
+# =========================
+# DOWNLOAD
+# =========================
+
+def download_music(url, service, progress_hook):
+
+    filename = None
 
     if service == "youtube":
 
-        print("YOUTUBE: using Deno + EJS")
-
         options = {
-
-            # Audio
             "format": "bestaudio/best",
 
-            # YouTube JavaScript challenge support
             "js_runtimes": {
                 "deno": {}
             },
 
-            # Download EJS component from npm
             "remote_components": [
                 "ejs:npm"
             ],
 
-            # Output
-            "outtmpl": output_template,
+            "outtmpl": "music_%(id)s.%(ext)s",
 
             "noplaylist": True,
 
-            # Logging
             "quiet": True,
             "no_warnings": False,
 
-            # Network
             "socket_timeout": 60,
+
             "retries": 5,
             "fragment_retries": 5,
 
-            # FFmpeg
             "ffmpeg_location": FFMPEG_PATH,
 
-            # Progress
             "progress_hooks": [
                 progress_hook
             ],
 
-            # MP3 conversion
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
-                    "preferredquality": "320",
+                    "preferredquality": "320"
                 }
-            ],
+            ]
         }
-
-
-    # ==================================================
-    # SoundCloud
-    # ==================================================
 
     elif service == "soundcloud":
 
-        print(
-            "SOUNDCLOUD: optimized download mode"
-        )
-
         options = {
-
             "format": "bestaudio/best",
 
-            "outtmpl": output_template,
+            "outtmpl": "music_%(id)s.%(ext)s",
 
             "noplaylist": True,
 
             "quiet": True,
-
-            "no_warnings": True,
+            "no_warnings": False,
 
             "socket_timeout": 60,
 
             "retries": 5,
-
             "fragment_retries": 5,
 
+            "extractor_retries": 3,
             "file_access_retries": 5,
 
-            "extractor_retries": 3,
-
             "continuedl": True,
-
             "nopart": True,
 
             "ffmpeg_location": FFMPEG_PATH,
@@ -408,342 +322,91 @@ def download_music(
                 {
                     "key": "FFmpegExtractAudio",
                     "preferredcodec": "mp3",
-                    "preferredquality": "320",
+                    "preferredquality": "320"
                 }
-            ],
+            ]
         }
 
     else:
+        raise RuntimeError("Unsupported service")
 
-        raise ValueError(
-            "Unsupported service"
-        )
-
-
-    # ==================================================
-    # Start yt-dlp
-    # ==================================================
-
-    start_time = time.time()
-
-    print(
-        "YT-DLP START:",
-        url
-    )
-
-    with yt_dlp.YoutubeDL(options) as ydl:
-
-        info = ydl.extract_info(
-            url,
-            download=True
-        )
-
-        title = (
-            info.get("title")
-            or "music"
-        )
-
-        performer = (
-            info.get("artist")
-            or info.get("uploader")
-            or "Unknown"
-        )
-
-        downloaded_file = (
-            ydl.prepare_filename(info)
-        )
-
-        mp3_file = (
-            os.path.splitext(downloaded_file)[0]
-            + ".mp3"
-        )
-
-    elapsed = time.time() - start_time
-
-    print(
-        f"YT-DLP FINISHED IN: "
-        f"{elapsed:.1f} seconds"
-    )
-
-
-    # ==================================================
-    # Find MP3
-    # ==================================================
-
-    if not os.path.exists(mp3_file):
-
-        mp3_files = glob.glob(
-            "music_*.mp3"
-        )
-
-        if not mp3_files:
-
-            raise FileNotFoundError(
-                "MP3 file was not created."
-            )
-
-        mp3_file = max(
-            mp3_files,
-            key=os.path.getmtime
-        )
-
-    return (
-        mp3_file,
-        title,
-        performer
-    )
-
-
-# ==================================================
-# Handle Message
-# ==================================================
-
-def handle_message(
-    chat_id,
-    message_id,
-    text
-):
-
-    if not text:
-        return
-
-    url = text.strip()
-
-
-    # ==================================================
-    # YouTube
-    # ==================================================
-
-    if (
-        "youtube.com/" in url
-        or "youtu.be/" in url
-    ):
-
-        service_name = "▶️ YouTube"
-        service = "youtube"
-
-
-    # ==================================================
-    # SoundCloud
-    # ==================================================
-
-    elif (
-        "soundcloud.com/" in url
-        or "on.soundcloud.com/" in url
-    ):
-
-        service_name = "☁️ SoundCloud"
-        service = "soundcloud"
-
-
-    # ==================================================
-    # Spotify
-    # ==================================================
-
-    elif "spotify.com/" in url:
-
-        try:
-
-            print(
-                "SPOTIFY CHECK:",
-                url
-            )
-
-            spotify_response = client.get(
-                "https://open.spotify.com/oembed",
-                params={
-                    "url": url
-                },
-                timeout=30
-            )
-
-            spotify_response.raise_for_status()
-
-            spotify_data = (
-                spotify_response.json()
-            )
-
-            title = spotify_data.get(
-                "title",
-                "Unknown"
-            )
-
-            send_message(
-                chat_id,
-
-                "🟢 Spotify\n\n"
-                f"🎵 {title}\n\n"
-                "ℹ️ لینک Spotify با موفقیت "
-                "شناسایی شد.\n"
-                "⬇️ دانلود مستقیم از Spotify "
-                "فعلاً انجام نمی‌شود."
-            )
-
-            print(
-                "SPOTIFY SUCCESS:",
-                title
-            )
-
-        except Exception as error:
-
-            print(
-                "SPOTIFY ERROR:",
-                repr(error)
-            )
-
-            send_message(
-                chat_id,
-
-                "❌ نتونستم اطلاعات این "
-                "لینک Spotify رو دریافت کنم."
-            )
-
-        return
-
-
-    # ==================================================
-    # Radio Javan
-    # ==================================================
-
-    elif (
-        "radiojavan.com/" in url
-        or "rj.app/" in url
-    ):
-
-        try:
-
-            print(
-                "RADIO JAVAN CHECK:",
-                url
-            )
-
-            page = client.get(
-                url,
-                timeout=30
-            )
-
-            page.raise_for_status()
-
-            html = page.text
-
-            title = None
-
-            match = re.search(
-                r"<title[^>]*>(.*?)</title>",
-                html,
-                re.IGNORECASE | re.DOTALL
-            )
-
-            if match:
-
-                title = (
-                    match.group(1)
-                    .strip()
-                )
-
-            if not title:
-
-                title = "Radio Javan"
-
-            send_message(
-                chat_id,
-
-                "🎶 Radio Javan\n\n"
-                f"🎵 {title}\n\n"
-                "ℹ️ لینک Radio Javan "
-                "شناسایی شد.\n"
-                "⬇️ دانلود مستقیم فعلاً "
-                "فعال نیست."
-            )
-
-            print(
-                "RADIO JAVAN SUCCESS:",
-                title
-            )
-
-        except Exception as error:
-
-            print(
-                "RADIO JAVAN ERROR:",
-                repr(error)
-            )
-
-            send_message(
-                chat_id,
-
-                "❌ نتونستم اطلاعات این "
-                "لینک Radio Javan رو دریافت کنم."
-            )
-
-        return
-
-
-    # ==================================================
-    # Invalid Link
-    # ==================================================
-
-    else:
-
-        send_message(
-            chat_id,
-
-            "❌ لطفاً یک لینک معتبر "
-            "YouTube، SoundCloud، "
-            "Spotify یا Radio Javan بفرست."
-        )
-
-        return
-
-
-    # ==================================================
-    # Download Status
-    # ==================================================
-
-    status = send_message(
-        chat_id,
-
-        f"{service_name}\n\n"
-        "🔎 در حال بررسی لینک..."
-    )
-
-    status_message_id = (
-        status["result"]["message_id"]
-    )
-
-    mp3_file = None
-
-
-    # ==================================================
-    # Download
-    # ==================================================
+    print("YT-DLP START:", url)
 
     try:
 
-        print(
-            "DOWNLOAD START:",
-            url
-        )
+        with yt_dlp.YoutubeDL(options) as ydl:
 
-        progress = DownloadProgress(
-            chat_id,
-            status_message_id,
-            service_name
-        )
+            info = ydl.extract_info(
+                url,
+                download=True
+            )
 
-        (
-            mp3_file,
-            title,
-            performer
-        ) = download_music(
-            url,
-            service,
-            progress.hook
-        )
+            if not info:
+                raise RuntimeError("No media information returned")
 
-        print(
-            "DOWNLOAD SUCCESS:",
-            title
-        )
+            title = info.get("title") or "Unknown"
+
+            artist = (
+                info.get("artist")
+                or info.get("uploader")
+                or info.get("creator")
+            )
+
+            requested_downloads = info.get(
+                "requested_downloads"
+            )
+
+            if requested_downloads:
+
+                for item in requested_downloads:
+
+                    path = item.get("filepath")
+
+                    if path and os.path.exists(path):
+                        filename = path
+                        break
+
+            if not filename:
+
+                video_id = info.get("id")
+
+                if video_id:
+
+                    candidates = glob.glob(
+                        f"music_{video_id}.*"
+                    )
+
+                    mp3_candidates = [
+                        x for x in candidates
+                        if x.lower().endswith(".mp3")
+                    ]
+
+                    if mp3_candidates:
+                        filename = mp3_candidates[0]
+
+                    elif candidates:
+                        filename = candidates[0]
+
+            if not filename or not os.path.exists(filename):
+
+                candidates = glob.glob("music_*.*")
+
+                if candidates:
+
+                    candidates.sort(
+                        key=os.path.getmtime,
+                        reverse=True
+                    )
+
+                    filename = candidates[0]
+
+            if not filename or not os.path.exists(filename):
+
+                raise RuntimeError(
+                    "Downloaded file was not found"
+                )
+
+            return filename, title, artist
 
     except Exception as error:
 
@@ -752,238 +415,234 @@ def handle_message(
             repr(error)
         )
 
-        edit_message(
-            chat_id,
-            status_message_id,
+        raise
 
-            f"{service_name}\n\n"
-            "❌ دانلود آهنگ انجام نشد.\n\n"
-            "لطفاً لینک دیگری امتحان کن."
+
+# =========================
+# MESSAGE HANDLER
+# =========================
+
+def handle_message(message):
+
+    chat = message.get("chat", {})
+    chat_id = chat.get("id")
+
+    text = message.get("text", "")
+
+    if not chat_id:
+        return
+
+    if text == "/start":
+
+        send_message(
+            chat_id,
+            "🎵 سلام!\n\n"
+            "لینک آهنگ را بفرست تا بررسی کنم.\n\n"
+            "پشتیبانی فعلی:\n"
+            "✅ SoundCloud\n"
+            "⚠️ YouTube\n"
+            "ℹ️ Spotify\n"
+            "ℹ️ Radio Javan"
         )
 
         return
 
+    if not text:
+        return
 
-    # ==================================================
-    # Upload
-    # ==================================================
+    url_match = re.search(
+        r"https?://\S+",
+        text
+    )
+
+    if not url_match:
+
+        send_message(
+            chat_id,
+            "لطفاً لینک آهنگ را بفرست 🎵"
+        )
+
+        return
+
+    url = url_match.group(0).rstrip(
+        ".,!?)]}"
+    )
+
+    service = detect_service(url)
+
+    if not service:
+
+        send_message(
+            chat_id,
+            "این لینک از سرویس‌های پشتیبانی‌شده نیست."
+        )
+
+        return
+
+    # =========================
+    # SPOTIFY
+    # =========================
+
+    if service == "spotify":
+
+        send_message(
+            chat_id,
+            "ℹ️ لینک Spotify شناسایی شد.\n"
+            "دانلود مستقیم Spotify فعلاً فعال نیست."
+        )
+
+        return
+
+    # =========================
+    # RADIO JAVAN
+    # =========================
+
+    if service == "radiojavan":
+
+        send_message(
+            chat_id,
+            "ℹ️ لینک Radio Javan شناسایی شد.\n"
+            "دانلود مستقیم Radio Javan فعلاً فعال نیست."
+        )
+
+        return
+
+    # =========================
+    # DOWNLOAD
+    # =========================
+
+    status_message = send_message(
+        chat_id,
+        "🔎 در حال بررسی لینک..."
+    )
+
+    progress = DownloadProgress(
+        chat_id,
+        status_message
+    )
 
     try:
 
+        print(
+            "DOWNLOAD START:",
+            url
+        )
+
+        filename, title, artist = download_music(
+            url,
+            service,
+            progress.hook
+        )
+
+        print(
+            "DOWNLOAD SUCCESS:",
+            filename
+        )
+
         edit_message(
             chat_id,
-            status_message_id,
-
-            f"{service_name}\n\n"
-            "📤 در حال ارسال MP3..."
+            status_message,
+            "📤 در حال ارسال آهنگ..."
         )
 
-        print(
-            "UPLOAD START:",
-            title
-        )
-
-        upload_start = time.time()
-
-        send_audio(
+        result = send_audio(
             chat_id,
-            mp3_file,
-            title,
-            performer
+            filename,
+            title=title,
+            performer=artist
         )
 
-        upload_elapsed = (
-            time.time() - upload_start
-        )
+        if result and result.get("ok"):
 
-        print(
-            f"UPLOAD FINISHED IN: "
-            f"{upload_elapsed:.1f} seconds"
-        )
-
-        print(
-            "UPLOAD SUCCESS:",
-            title
-        )
-
-
-        # ==================================================
-        # Delete MP3
-        # ==================================================
-
-        if os.path.exists(mp3_file):
-
-            os.remove(mp3_file)
-
-            print(
-                "FILE DELETED:",
-                mp3_file
+            delete_message(
+                chat_id,
+                status_message
             )
 
+        else:
 
-        # ==================================================
-        # Delete status
-        # ==================================================
-
-        delete_message(
-            chat_id,
-            status_message_id
-        )
-
+            edit_message(
+                chat_id,
+                status_message,
+                "❌ ارسال آهنگ انجام نشد."
+            )
 
     except Exception as error:
 
+        error_text = str(error)
+
         print(
-            "UPLOAD ERROR:",
+            "FINAL ERROR:",
             repr(error)
         )
 
-        edit_message(
-            chat_id,
-            status_message_id,
-
-            f"{service_name}\n\n"
-            "⚠️ آهنگ دانلود شد اما "
-            "در ارسال به تلگرام "
-            "مشکلی پیش آمد."
-        )
-
-
-        if (
-            mp3_file
-            and os.path.exists(mp3_file)
+        # YouTube rate-limit / access error
+        if service == "youtube" and (
+            "429" in error_text
+            or "403" in error_text
+            or "Failed to extract any player response"
+            in error_text
         ):
 
-            try:
-
-                os.remove(mp3_file)
-
-                print(
-                    "FILE DELETED AFTER ERROR:",
-                    mp3_file
-                )
-
-            except Exception as delete_error:
-
-                print(
-                    "DELETE ERROR:",
-                    repr(delete_error)
-                )
-
-
-# ==================================================
-# Process Telegram Update
-# ==================================================
-
-def process_update(update):
-
-    try:
-
-        message = update.get("message")
-
-        if not message:
-            return
-
-        chat = message.get("chat")
-
-        if not chat:
-            return
-
-        chat_id = chat["id"]
-
-        text = message.get("text")
-
-        if not text:
-            return
-
-        text = text.strip()
-
-        print(
-            "MESSAGE:",
-            text
-        )
-
-
-        # ==================================================
-        # /start
-        # ==================================================
-
-        if text.startswith("/start"):
-
-            send_message(
-
+            edit_message(
                 chat_id,
-
-                "سلام 👋\n\n"
-
-                "🎵 لینک آهنگ رو بفرست.\n\n"
-
-                "پشتیبانی:\n"
-
-                "▶️ YouTube\n"
-                "☁️ SoundCloud\n"
-                "🟢 Spotify\n"
-                "🎶 Radio Javan\n\n"
-
-                "🎧 خروجی: MP3\n"
-                "🔥 کیفیت: 320kbps"
-
+                status_message,
+                "⚠️ YouTube در حال حاضر از سمت سرور "
+                "قابل دریافت نیست.\n\n"
+                "SoundCloud همچنان فعال است."
             )
 
-            return
+        else:
+
+            edit_message(
+                chat_id,
+                status_message,
+                "❌ دانلود آهنگ انجام نشد."
+            )
+
+    finally:
+
+        # Clean downloaded files
+        try:
+
+            for file in glob.glob(
+                "music_*.*"
+            ):
+
+                try:
+                    os.remove(file)
+                except Exception:
+                    pass
+
+        except Exception:
+            pass
 
 
-        handle_message(
-
-            chat_id,
-
-            message["message_id"],
-
-            text
-
-        )
-
-    except Exception as error:
-
-        print(
-            "UPDATE ERROR:",
-            repr(error)
-        )
-
-
-# ==================================================
-# HTTP Server
-# ==================================================
+# =========================
+# WEBHOOK SERVER
+# =========================
 
 class Handler(BaseHTTPRequestHandler):
-
-    def log_message(self, format, *args):
-        return
-
 
     def do_GET(self):
 
         if self.path == "/":
 
             self.send_response(200)
-
             self.send_header(
                 "Content-Type",
                 "text/plain; charset=utf-8"
             )
-
             self.end_headers()
 
             self.wfile.write(
-                b"Music Downloader Bot is running."
+                b"Music bot is running."
             )
 
-            return
+        else:
 
-
-        self.send_response(404)
-        self.end_headers()
-
+            self.send_response(404)
+            self.end_headers()
 
     def do_POST(self):
 
@@ -993,7 +652,6 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
 
             return
-
 
         try:
 
@@ -1008,33 +666,36 @@ class Handler(BaseHTTPRequestHandler):
                 content_length
             )
 
+            import json
+
             update = json.loads(
                 body.decode("utf-8")
             )
 
-
-            # Telegram باید سریع 200 دریافت کند
             self.send_response(200)
-
             self.send_header(
                 "Content-Type",
                 "text/plain"
             )
-
             self.end_headers()
 
-            self.wfile.write(b"OK")
-
-
-            # پردازش در Background
-            thread = threading.Thread(
-                target=process_update,
-                args=(update,),
-                daemon=True
+            self.wfile.write(
+                b"OK"
             )
 
-            thread.start()
+            message = update.get(
+                "message"
+            )
 
+            if message:
+
+                thread = threading.Thread(
+                    target=handle_message,
+                    args=(message,),
+                    daemon=True
+                )
+
+                thread.start()
 
         except Exception as error:
 
@@ -1045,16 +706,24 @@ class Handler(BaseHTTPRequestHandler):
 
             try:
 
-                self.send_response(500)
+                self.send_response(200)
                 self.end_headers()
 
             except Exception:
                 pass
 
+    def log_message(
+        self,
+        format,
+        *args
+    ):
 
-# ==================================================
-# Telegram Webhook
-# ==================================================
+        return
+
+
+# =========================
+# WEBHOOK SETUP
+# =========================
 
 def setup_webhook():
 
@@ -1066,24 +735,25 @@ def setup_webhook():
         "getMe"
     )
 
-    bot_name = (
-        result["result"].get(
-            "username",
-            "Unknown"
+    if not result or not result.get("ok"):
+
+        raise RuntimeError(
+            "Telegram connection failed"
         )
+
+    username = result["result"].get(
+        "username"
     )
 
     print(
-        f"Connected to @{bot_name}"
+        f"Connected to @{username}"
     )
-
 
     if not RENDER_URL:
 
         raise RuntimeError(
-            "RENDER_EXTERNAL_URL is not set."
+            "RENDER_EXTERNAL_URL is missing"
         )
-
 
     webhook_url = (
         RENDER_URL.rstrip("/")
@@ -1091,27 +761,31 @@ def setup_webhook():
     )
 
     print(
-        "WEBHOOK URL:",
+        "Setting webhook:",
         webhook_url
     )
 
-
     result = telegram(
         "setWebhook",
-        data={
+        {
             "url": webhook_url
         }
     )
 
+    if not result or not result.get("ok"):
+
+        raise RuntimeError(
+            "Failed to set Telegram webhook"
+        )
+
     print(
-        "WEBHOOK SET:",
-        result
+        "Webhook set successfully."
     )
 
 
-# ==================================================
-# Main
-# ==================================================
+# =========================
+# MAIN
+# =========================
 
 def main():
 
@@ -1123,33 +797,11 @@ def main():
     )
 
     print(
-        f"Web server running on port {PORT}"
+        f"Bot is running on port {PORT}..."
     )
 
-    print(
-        "Bot is running..."
-    )
+    server.serve_forever()
 
-    try:
-
-        server.serve_forever()
-
-    except KeyboardInterrupt:
-
-        print(
-            "\nBot stopped."
-        )
-
-    finally:
-
-        server.server_close()
-        client.close()
-
-
-# ==================================================
-# Start
-# ==================================================
 
 if __name__ == "__main__":
-
     main()
