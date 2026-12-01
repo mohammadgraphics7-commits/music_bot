@@ -1,4 +1,3 @@
-
 import os
 import glob
 import time
@@ -233,7 +232,7 @@ class DownloadProgress:
 
             now = time.time()
 
-            # Avoid excessive Telegram API calls.
+            # جلوگیری از درخواست زیاد به Telegram
             if (
                 percent == self.last_percent
                 or now - self.last_update < 5
@@ -273,7 +272,6 @@ class DownloadProgress:
 
                 speed_text = ""
 
-
             text = (
                 f"{self.service_name}\n\n"
                 "⬇️ در حال دانلود...\n\n"
@@ -308,71 +306,52 @@ def download_music(
     output_template = "music_%(id)s.%(ext)s"
 
 
-    # ------------------------------------------------
+    # ==================================================
     # YouTube
-    # ------------------------------------------------
+    # ==================================================
 
     if service == "youtube":
 
+        print("YOUTUBE: using Deno + EJS")
+
         options = {
 
+            # Audio
             "format": "bestaudio/best",
 
-            "js_runtimes": ["deno"],
+            # YouTube JavaScript challenge support
+            "js_runtimes": {
+                "deno": {}
+            },
 
+            # Download EJS component from npm
+            "remote_components": [
+                "ejs:npm"
+            ],
+
+            # Output
             "outtmpl": output_template,
 
             "noplaylist": True,
 
+            # Logging
             "quiet": True,
+            "no_warnings": False,
 
-            "no_warnings": True,
-
+            # Network
             "socket_timeout": 60,
-
             "retries": 5,
-
             "fragment_retries": 5,
 
+            # FFmpeg
             "ffmpeg_location": FFMPEG_PATH,
 
+            # Progress
             "progress_hooks": [
                 progress_hook
             ],
 
-            "postprocessors": [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "320",
-                }
-            ],
-        }
-
-        options = {
-
-            "format": "bestaudio/best",
-
-            "outtmpl": output_template,
-
-            "noplaylist": True,
-
-            "quiet": True,
-
-            "no_warnings": True,
-
-            "socket_timeout": 60,
-
-            "retries": 5,
-
-            "fragment_retries": 5,
-
-            "ffmpeg_location": FFMPEG_PATH,
-
-            "progress_hooks": [
-                progress_hook
-            ],
-
+            # MP3 conversion
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
@@ -383,9 +362,9 @@ def download_music(
         }
 
 
-    # ------------------------------------------------
+    # ==================================================
     # SoundCloud
-    # ------------------------------------------------
+    # ==================================================
 
     elif service == "soundcloud":
 
@@ -441,9 +420,9 @@ def download_music(
         )
 
 
-    # ------------------------------------------------
+    # ==================================================
     # Start yt-dlp
-    # ------------------------------------------------
+    # ==================================================
 
     start_time = time.time()
 
@@ -487,9 +466,9 @@ def download_music(
     )
 
 
-    # ------------------------------------------------
+    # ==================================================
     # Find MP3
-    # ------------------------------------------------
+    # ==================================================
 
     if not os.path.exists(mp3_file):
 
@@ -828,9 +807,9 @@ def handle_message(
         )
 
 
-        # ------------------------------------------------
+        # ==================================================
         # Delete MP3
-        # ------------------------------------------------
+        # ==================================================
 
         if os.path.exists(mp3_file):
 
@@ -842,9 +821,9 @@ def handle_message(
             )
 
 
-        # ------------------------------------------------
+        # ==================================================
         # Delete status
-        # ------------------------------------------------
+        # ==================================================
 
         delete_message(
             chat_id,
@@ -925,9 +904,9 @@ def process_update(update):
         )
 
 
-        # ------------------------------------------------
+        # ==================================================
         # /start
-        # ------------------------------------------------
+        # ==================================================
 
         if text.startswith("/start"):
 
@@ -1034,17 +1013,20 @@ class Handler(BaseHTTPRequestHandler):
             )
 
 
-            # Telegram must receive 200 quickly.
+            # Telegram باید سریع 200 دریافت کند
             self.send_response(200)
+
             self.send_header(
                 "Content-Type",
                 "text/plain"
             )
+
             self.end_headers()
+
             self.wfile.write(b"OK")
 
 
-            # Process in background.
+            # پردازش در Background
             thread = threading.Thread(
                 target=process_update,
                 args=(update,),
