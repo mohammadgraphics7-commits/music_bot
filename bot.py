@@ -2,17 +2,36 @@ import os
 import glob
 import time
 import re
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
 import httpx
 import yt_dlp
+import imageio_ffmpeg
 
 
 # ==================================================
-# Telegram Bot Token
+# Settings
 # ==================================================
 
-TOKEN = "9270007738:AAG4IBD90muXxoBLorbCBaywazf__uYwNVk"
+TOKEN = os.getenv("TOKEN")
+
+if not TOKEN:
+    raise RuntimeError("TOKEN environment variable is not set.")
 
 API_URL = f"https://api.telegram.org/bot{TOKEN}"
+
+PORT = int(os.getenv("PORT", "10000"))
+RENDER_URL = os.getenv("RENDER_EXTERNAL_URL")
+
+
+# ==================================================
+# FFmpeg
+# ==================================================
+
+FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
+
+print("FFMPEG:", FFMPEG_PATH)
 
 
 # ==================================================
@@ -23,8 +42,8 @@ client = httpx.Client(
     timeout=httpx.Timeout(
         connect=30,
         read=60,
-        write=180,
-        pool=180
+        write=300,
+        pool=300
     ),
     follow_redirects=True
 )
@@ -64,7 +83,7 @@ def send_message(chat_id, text):
     return telegram(
         "sendMessage",
         data={
-            "chat_id": chat_id,
+            "chat_id": str(chat_id),
             "text": text
         }
     )
@@ -81,8 +100,8 @@ def delete_message(chat_id, message_id):
         telegram(
             "deleteMessage",
             data={
-                "chat_id": chat_id,
-                "message_id": message_id
+                "chat_id": str(chat_id),
+                "message_id": str(message_id)
             }
         )
 
@@ -162,6 +181,8 @@ def download_music(url, service):
 
             "fragment_retries": 5,
 
+            "ffmpeg_location": FFMPEG_PATH,
+
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
@@ -193,22 +214,21 @@ def download_music(url, service):
 
             "no_warnings": True,
 
-            # مهم برای SoundCloud
-            "socket_timeout": 30,
+            "socket_timeout": 60,
 
-            # جلوگیری از retryهای طولانی
-            "retries": 2,
+            "retries": 5,
 
-            "fragment_retries": 2,
+            "fragment_retries": 5,
 
-            "file_access_retries": 2,
+            "file_access_retries": 5,
 
-            "extractor_retries": 2,
+            "extractor_retries": 3,
 
-            # عدم تلاش بی‌نهایت
-            "continuedl": False,
+            "continuedl": True,
 
             "nopart": True,
+
+            "ffmpeg_location": FFMPEG_PATH,
 
             "postprocessors": [
                 {
@@ -376,12 +396,9 @@ def handle_message(
                 chat_id,
 
                 "🟢 Spotify\n\n"
-
                 f"🎵 {title}\n\n"
-
                 "ℹ️ لینک Spotify با موفقیت "
                 "شناسایی شد.\n"
-
                 "⬇️ دانلود مستقیم از Spotify "
                 "فعلاً انجام نمی‌شود."
             )
@@ -456,12 +473,9 @@ def handle_message(
                 chat_id,
 
                 "🎶 Radio Javan\n\n"
-
                 f"🎵 {title}\n\n"
-
                 "ℹ️ لینک Radio Javan "
                 "شناسایی شد.\n"
-
                 "⬇️ دانلود مستقیم فعلاً "
                 "فعال نیست."
             )
@@ -716,212 +730,277 @@ def handle_message(
 
 
 # ==================================================
-# Main Polling
+# Process Telegram Update
 # ==================================================
 
-def main():
-
-    print(
-        "Checking Telegram connection..."
-    )
+def process_update(update):
 
     try:
 
-        result = telegram(
-            "getMe"
-        )
+        message = update.get("message")
 
-        bot_name = (
-            result["result"].get(
-                "username",
-                "Unknown"
-            )
-        )
+        if not message:
+            return
+
+        chat = message.get("chat")
+
+        if not chat:
+            return
+
+        chat_id = chat["id"]
+
+        text = message.get("text")
+
+        if not text:
+            return
+
+        text = text.strip()
 
         print(
-            f"Connected to @{bot_name}"
+            "MESSAGE:",
+            text
+        )
+
+
+        # ------------------------------------------------
+        # /start
+        # ------------------------------------------------
+
+        if text.startswith("/start"):
+
+            send_message(
+
+                chat_id,
+
+                "سلام 👋\n\n"
+
+                "🎵 لینک آهنگ رو بفرست.\n\n"
+
+                "پشتیبانی:\n"
+
+                "▶️ YouTube\n"
+                "☁️ SoundCloud\n"
+                "🟢 Spotify\n"
+                "🎶 Radio Javan\n\n"
+
+                "🎧 خروجی: MP3\n"
+                "🔥 کیفیت: 320kbps"
+
+            )
+
+            return
+
+
+        handle_message(
+
+            chat_id,
+
+            message["message_id"],
+
+            text
+
         )
 
     except Exception as error:
 
         print(
-            "TELEGRAM CONNECTION ERROR:",
+            "UPDATE ERROR:",
             repr(error)
         )
 
+
+# ==================================================
+# HTTP Server
+# ==================================================
+
+class Handler(BaseHTTPRequestHandler):
+
+    def log_message(self, format, *args):
         return
 
 
-    print(
-        "Bot is running..."
-    )
+    def do_GET(self):
 
-    offset = None
+        if self.path == "/":
+
+            self.send_response(200)
+
+            self.send_header(
+                "Content-Type",
+                "text/plain; charset=utf-8"
+            )
+
+            self.end_headers()
+
+            self.wfile.write(
+                b"Music Downloader Bot is running."
+            )
+
+            return
 
 
-    # ==================================================
-    # Polling
-    # ==================================================
+        self.send_response(404)
+        self.end_headers()
 
-    while True:
+
+    def do_POST(self):
+
+        if self.path != "/telegram":
+
+            self.send_response(404)
+            self.end_headers()
+
+            return
+
 
         try:
 
-            data = {
-
-                "timeout": 5,
-
-                "allowed_updates": [
-                    "message"
-                ]
-
-            }
-
-            if offset is not None:
-
-                data["offset"] = offset
-
-
-            response = client.post(
-
-                f"{API_URL}/getUpdates",
-
-                json=data,
-
-                timeout=15
-
+            content_length = int(
+                self.headers.get(
+                    "Content-Length",
+                    0
+                )
             )
 
-            response.raise_for_status()
+            body = self.rfile.read(
+                content_length
+            )
 
-            result = response.json()
+            import json
 
-
-            if not result.get("ok"):
-
-                print(
-                    "GET UPDATES ERROR:",
-                    result
-                )
-
-                time.sleep(2)
-
-                continue
-
-
-            updates = result.get(
-                "result",
-                []
+            update = json.loads(
+                body.decode("utf-8")
             )
 
 
-            for update in updates:
-
-                offset = (
-                    update["update_id"] + 1
-                )
-
-                message = update.get(
-                    "message"
-                )
-
-                if not message:
-                    continue
+            # Telegram must receive 200 quickly.
+            self.send_response(200)
+            self.send_header(
+                "Content-Type",
+                "text/plain"
+            )
+            self.end_headers()
+            self.wfile.write(b"OK")
 
 
-                chat = message.get(
-                    "chat"
-                )
-
-                if not chat:
-                    continue
-
-
-                chat_id = chat["id"]
-
-                text = message.get(
-                    "text"
-                )
-
-                if not text:
-                    continue
-
-
-                text = text.strip()
-
-
-                print(
-                    "MESSAGE:",
-                    text
-                )
-
-
-                # ==================================================
-                # /start
-                # ==================================================
-
-                if text.startswith(
-                    "/start"
-                ):
-
-                    send_message(
-
-                        chat_id,
-
-                        "سلام 👋\n\n"
-
-                        "🎵 لینک آهنگ رو بفرست.\n\n"
-
-                        "پشتیبانی:\n"
-
-                        "▶️ YouTube\n"
-                        "☁️ SoundCloud\n"
-                        "🟢 Spotify\n"
-                        "🎶 Radio Javan\n\n"
-
-                        "🎧 خروجی: MP3\n"
-                        "🔥 کیفیت: 320kbps"
-
-                    )
-
-                    continue
-
-
-                # ==================================================
-                # Handle link
-                # ==================================================
-
-                handle_message(
-
-                    chat_id,
-
-                    message["message_id"],
-
-                    text
-
-                )
-
-
-        except KeyboardInterrupt:
-
-            print(
-                "\nBot stopped."
+            # Process in background.
+            thread = threading.Thread(
+                target=process_update,
+                args=(update,),
+                daemon=True
             )
 
-            break
+            thread.start()
 
 
         except Exception as error:
 
             print(
-                "POLLING ERROR:",
+                "WEBHOOK ERROR:",
                 repr(error)
             )
 
-            time.sleep(2)
+            try:
+
+                self.send_response(500)
+                self.end_headers()
+
+            except Exception:
+                pass
 
 
-    client.close()
+# ==================================================
+# Telegram Webhook
+# ==================================================
+
+def setup_webhook():
+
+    print(
+        "Checking Telegram connection..."
+    )
+
+    result = telegram(
+        "getMe"
+    )
+
+    bot_name = (
+        result["result"].get(
+            "username",
+            "Unknown"
+        )
+    )
+
+    print(
+        f"Connected to @{bot_name}"
+    )
+
+
+    if not RENDER_URL:
+
+        raise RuntimeError(
+            "RENDER_EXTERNAL_URL is not set."
+        )
+
+
+    webhook_url = (
+        RENDER_URL.rstrip("/")
+        + "/telegram"
+    )
+
+    print(
+        "WEBHOOK URL:",
+        webhook_url
+    )
+
+
+    result = telegram(
+        "setWebhook",
+        data={
+            "url": webhook_url
+        }
+    )
+
+    print(
+        "WEBHOOK SET:",
+        result
+    )
+
+
+# ==================================================
+# Main
+# ==================================================
+
+def main():
+
+    setup_webhook()
+
+    server = HTTPServer(
+        ("0.0.0.0", PORT),
+        Handler
+    )
+
+    print(
+        f"Web server running on port {PORT}"
+    )
+
+    print(
+        "Bot is running..."
+    )
+
+    try:
+
+        server.serve_forever()
+
+    except KeyboardInterrupt:
+
+        print(
+            "\nBot stopped."
+        )
+
+    finally:
+
+        server.server_close()
+        client.close()
 
 
 # ==================================================
