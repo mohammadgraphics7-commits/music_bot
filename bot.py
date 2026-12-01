@@ -318,6 +318,41 @@ def download_music(
 
             "format": "bestaudio/best",
 
+            "js_runtimes": ["deno"],
+
+            "outtmpl": output_template,
+
+            "noplaylist": True,
+
+            "quiet": True,
+
+            "no_warnings": True,
+
+            "socket_timeout": 60,
+
+            "retries": 5,
+
+            "fragment_retries": 5,
+
+            "ffmpeg_location": FFMPEG_PATH,
+
+            "progress_hooks": [
+                progress_hook
+            ],
+
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "320",
+                }
+            ],
+        }
+
+        options = {
+
+            "format": "bestaudio/best",
+
             "outtmpl": output_template,
 
             "noplaylist": True,
