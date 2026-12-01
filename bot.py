@@ -1,8 +1,10 @@
+
 import os
 import glob
 import time
 import re
 import threading
+import json
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import httpx
@@ -90,6 +92,33 @@ def send_message(chat_id, text):
 
 
 # ==================================================
+# Edit Message
+# ==================================================
+
+def edit_message(chat_id, message_id, text):
+
+    try:
+
+        return telegram(
+            "editMessageText",
+            data={
+                "chat_id": str(chat_id),
+                "message_id": str(message_id),
+                "text": text
+            }
+        )
+
+    except Exception as error:
+
+        print(
+            "EDIT MESSAGE ERROR:",
+            repr(error)
+        )
+
+        return None
+
+
+# ==================================================
 # Delete Message
 # ==================================================
 
@@ -150,12 +179,134 @@ def send_audio(
 
 
 # ==================================================
+# Download Progress
+# ==================================================
+
+class DownloadProgress:
+
+    def __init__(
+        self,
+        chat_id,
+        status_message_id,
+        service_name
+    ):
+
+        self.chat_id = chat_id
+        self.status_message_id = status_message_id
+        self.service_name = service_name
+
+        self.last_percent = -1
+        self.last_update = 0
+
+
+    def hook(self, data):
+
+        try:
+
+            status = data.get("status")
+
+            if status != "downloading":
+                return
+
+            total_bytes = (
+                data.get("total_bytes")
+                or data.get("total_bytes_estimate")
+            )
+
+            downloaded_bytes = (
+                data.get("downloaded_bytes", 0)
+            )
+
+            if not total_bytes:
+                return
+
+            percent = int(
+                downloaded_bytes
+                * 100
+                / total_bytes
+            )
+
+            percent = max(
+                0,
+                min(100, percent)
+            )
+
+            now = time.time()
+
+            # Avoid excessive Telegram API calls.
+            if (
+                percent == self.last_percent
+                or now - self.last_update < 5
+            ):
+                return
+
+            self.last_percent = percent
+            self.last_update = now
+
+            bar_length = 10
+
+            filled = int(
+                bar_length
+                * percent
+                / 100
+            )
+
+            bar = (
+                "█" * filled
+                + "░" * (bar_length - filled)
+            )
+
+            speed = data.get("speed")
+
+            if speed:
+
+                speed_mb = (
+                    speed / 1024 / 1024
+                )
+
+                speed_text = (
+                    f"\n⚡ سرعت: "
+                    f"{speed_mb:.2f} MB/s"
+                )
+
+            else:
+
+                speed_text = ""
+
+
+            text = (
+                f"{self.service_name}\n\n"
+                "⬇️ در حال دانلود...\n\n"
+                f"{bar} {percent}%"
+                f"{speed_text}"
+            )
+
+            edit_message(
+                self.chat_id,
+                self.status_message_id,
+                text
+            )
+
+        except Exception as error:
+
+            print(
+                "PROGRESS ERROR:",
+                repr(error)
+            )
+
+
+# ==================================================
 # Download Music
 # ==================================================
 
-def download_music(url, service):
+def download_music(
+    url,
+    service,
+    progress_hook
+):
 
     output_template = "music_%(id)s.%(ext)s"
+
 
     # ------------------------------------------------
     # YouTube
@@ -183,6 +334,10 @@ def download_music(url, service):
 
             "ffmpeg_location": FFMPEG_PATH,
 
+            "progress_hooks": [
+                progress_hook
+            ],
+
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
@@ -191,6 +346,7 @@ def download_music(url, service):
                 }
             ],
         }
+
 
     # ------------------------------------------------
     # SoundCloud
@@ -229,6 +385,10 @@ def download_music(url, service):
             "nopart": True,
 
             "ffmpeg_location": FFMPEG_PATH,
+
+            "progress_hooks": [
+                progress_hook
+            ],
 
             "postprocessors": [
                 {
@@ -287,8 +447,10 @@ def download_music(url, service):
     elapsed = time.time() - start_time
 
     print(
-        f"YT-DLP FINISHED IN: {elapsed:.1f} seconds"
+        f"YT-DLP FINISHED IN: "
+        f"{elapsed:.1f} seconds"
     )
+
 
     # ------------------------------------------------
     # Find MP3
@@ -527,7 +689,7 @@ def handle_message(
         chat_id,
 
         f"{service_name}\n\n"
-        "⏳ در حال دانلود آهنگ..."
+        "🔎 در حال بررسی لینک..."
     )
 
     status_message_id = (
@@ -548,13 +710,20 @@ def handle_message(
             url
         )
 
+        progress = DownloadProgress(
+            chat_id,
+            status_message_id,
+            service_name
+        )
+
         (
             mp3_file,
             title,
             performer
         ) = download_music(
             url,
-            service
+            service,
+            progress.hook
         )
 
         print(
@@ -569,30 +738,14 @@ def handle_message(
             repr(error)
         )
 
-        try:
+        edit_message(
+            chat_id,
+            status_message_id,
 
-            telegram(
-                "editMessageText",
-
-                data={
-                    "chat_id": str(chat_id),
-
-                    "message_id": str(
-                        status_message_id
-                    ),
-
-                    "text":
-                        f"{service_name}\n\n"
-                        "❌ دانلود آهنگ انجام نشد."
-                }
-            )
-
-        except Exception as edit_error:
-
-            print(
-                "STATUS ERROR:",
-                repr(edit_error)
-            )
+            f"{service_name}\n\n"
+            "❌ دانلود آهنگ انجام نشد.\n\n"
+            "لطفاً لینک دیگری امتحان کن."
+        )
 
         return
 
@@ -603,20 +756,12 @@ def handle_message(
 
     try:
 
-        telegram(
-            "editMessageText",
+        edit_message(
+            chat_id,
+            status_message_id,
 
-            data={
-                "chat_id": str(chat_id),
-
-                "message_id": str(
-                    status_message_id
-                ),
-
-                "text":
-                    f"{service_name}\n\n"
-                    "📤 در حال ارسال MP3..."
-            }
+            f"{service_name}\n\n"
+            "📤 در حال ارسال MP3..."
         )
 
         print(
@@ -679,32 +824,15 @@ def handle_message(
             repr(error)
         )
 
-        try:
+        edit_message(
+            chat_id,
+            status_message_id,
 
-            telegram(
-                "editMessageText",
-
-                data={
-                    "chat_id": str(chat_id),
-
-                    "message_id": str(
-                        status_message_id
-                    ),
-
-                    "text":
-                        f"{service_name}\n\n"
-                        "⚠️ آهنگ دانلود شد اما "
-                        "در ارسال به تلگرام "
-                        "مشکلی پیش آمد."
-                }
-            )
-
-        except Exception as edit_error:
-
-            print(
-                "STATUS ERROR:",
-                repr(edit_error)
-            )
+            f"{service_name}\n\n"
+            "⚠️ آهنگ دانلود شد اما "
+            "در ارسال به تلگرام "
+            "مشکلی پیش آمد."
+        )
 
 
         if (
@@ -865,8 +993,6 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(
                 content_length
             )
-
-            import json
 
             update = json.loads(
                 body.decode("utf-8")
